@@ -1,0 +1,294 @@
+import pandas as pd
+import numpy as np
+from pathlib import Path
+from collections import deque
+
+from selenium import webdriver
+from selenium.webdriver.edge.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.common.exceptions import NoSuchElementException, ElementNotInteractableException, StaleElementReferenceException, TimeoutException
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.edge.options import Options
+
+import requests
+from requests.exceptions import ReadTimeout, Timeout, RequestException, ConnectTimeout
+
+from lxml import html
+
+from datetime import datetime, date, time, timezone, timedelta
+import time as time_aux
+
+import os, glob, warnings
+import zipfile
+import pyodbc
+import tempfile
+
+import folium
+from matplotlib.colors import ListedColormap, BoundaryNorm
+import matplotlib.colors as mcolors
+import geopandas as gpd
+
+from concurrent.futures import ThreadPoolExecutor
+
+from IPython.display import clear_output
+
+global CAMINHO
+global OUTPUT_DIR
+
+global ID_HIDRO
+global SENHA_HIDRO
+
+CAMINHO = Path(r"")
+OUTPUT_DIR = Path(r'')
+
+def hidroweb(ID_HIDRO, SENHA_HIDRO, CAMINHO, INTERVALO = 'HORA_24'):
+    
+    codigos_estacoes = [] ##### INSERIR CÓDIGOS
+
+    codigos = codigos_estacoes.copy()
+
+    token = ""
+    lista = []
+    
+    for i in range(len(codigos_estacoes)):
+        codigo = codigos[i]
+        print(f"HIDROWEB: {i+1}/{len(codigos_estacoes)}")
+        while True:
+            try:
+                response = requests.get(
+                    "https://www.ana.gov.br/hidrowebservice/EstacoesTelemetricas/"
+                    "HidroinfoanaSerieTelemetricaAdotada/v1",
+                    params={
+                        "Código da Estação": codigo,
+                        "Tipo Filtro Data": "DATA_LEITURA",
+                        "Range Intervalo de busca": INTERVALO
+                    },
+                    headers={
+                        "accept": "*/*",
+                        "Authorization": f"Bearer {token}"
+                    }
+                )
+                
+                if response.status_code == 401:
+                    print("Erro de autenticação, obtendo novo token...")
+                    while True:
+                        r = requests.get('https://www.ana.gov.br/hidrowebservice/EstacoesTelemetricas/OAUth/v1',
+                            headers = {'accept': '*/*',
+                                        'Identificador': ID_HIDRO,
+                                        'Senha': SENHA_HIDRO})
+                        if r.status_code == 200:
+                            teste = pd.DataFrame(r.json())
+                            teste['index'] = teste.index
+                            teste = teste.reset_index()
+                            token = teste[teste["index"] == "tokenautenticacao"]["items"].to_list()[0]
+                            break
+                
+                else:
+                    if response.status_code == 200:
+                        break
+                    else:
+                        print(codigo, response.status_code)
+            except ConnectTimeout as e:
+                print(e)
+                pass
+                    
+        aux = response.json()["items"]
+        if aux:
+            for item in aux:
+                lista.append({
+                    # "codigo_aux": codigo,
+                    **item
+                })
+    
+    df_lista = pd.DataFrame(lista)
+    
+    if not df_lista.empty:
+        
+        df_lista.columns = [str(col).lower() for col in df_lista.columns]
+        
+        df_lista = (df_lista
+                        .sort_values(["codigoestacao", "data_hora_medicao", "data_atualizacao"])
+                        .drop_duplicates(subset = ["codigoestacao", "data_hora_medicao", "data_atualizacao"], keep="last")
+                        .reset_index(drop=True))
+        
+        for aux_float in ["chuva_adotada", "cota_adotada", "vazao_adotada"]:
+            df_lista[aux_float] = df_lista[aux_float].astype(float)
+        for aux_int in ['chuva_adotada_status', 'cota_adotada_status', 'vazao_adotada_status']:
+            df_lista[aux_int] = df_lista[aux_int].astype('Int64')
+        for aux_data in ["data_hora_medicao", "data_atualizacao"]:
+                df_lista[aux_data] = pd.to_datetime(df_lista[aux_data], errors='coerce')
+            
+        df_lista.to_parquet(CAMINHO / f"hidro_medicoes_{datetime.today().strftime('%Y%m%d%H%M%S')}.parquet", index=False)
+    
+        print(max(df_lista['data_hora_medicao']))
+        
+    try:
+        df_lista = (pd.concat([pd.read_parquet(CAMINHO / 'hidro_medicoes.parquet'), df_lista], ignore_index=True)
+                    .sort_values(["codigoestacao", "data_hora_medicao", "data_atualizacao"])
+                    .drop_duplicates(subset = ["codigoestacao", "data_hora_medicao", "data_atualizacao"], keep="last")
+                    .reset_index(drop=True))
+    except FileNotFoundError:
+        pass
+    df_lista.to_parquet(CAMINHO / f"hidro_medicoes.parquet", index=False)
+    
+    return df_lista
+
+def calc_hidro(df_niveis, CAMINHO):
+    
+    df_alerta = pd.read_csv(CAMINHO / "hidro_alertas.csv", encoding='latin1', sep = ';', decimal = ',')
+    
+    # Ensure categorias in desired order (optional, but helpful)
+    categorias = ["Estiagem", "Atenção", "Alerta", "Inundação"]
+
+    wide = (
+        df_alerta
+        .pivot(index="id", columns="tipo_ref", values="valor")  # no aggregation
+        .reindex(columns=categorias)                            # enforce column order
+        .reset_index()
+    )
+    wide["Inundação"] = (wide["Inundação"].where(
+        wide["Inundação"].notna(),
+        np.trunc(wide["Alerta"] * 1.3))
+    )
+    wide["codigoestacao"] = wide["id"].astype("string").str.split(" - ").str[1].str.strip()
+    wide
+
+    alertas = (
+        df_alerta["id"]
+        .astype("string")
+        .str.split(" - ")
+        .str[1]
+        .str.strip()
+        .tolist()
+    )
+    alertas
+
+    # Em df_niveis
+    df_niveis = df_niveis.assign(
+        codigoestacao = df_niveis["codigoestacao"]
+            .astype("string")              # vira string/nullable
+            .str.strip()                   # remove espaços
+    )
+    # Agora faça o merge
+    df_niveis = df_niveis.merge(wide, on="codigoestacao", how="left")
+    df_niveis
+
+    # 2) Máxima data/hora por estação
+    max_dt = df_niveis.groupby('codigoestacao')['data_hora_medicao'].transform('max')
+
+    # 3) Dentro das linhas na data/hora máxima, pegar a maior Cota_Adotada por estação
+    #    Primeiro, marca as linhas que estão na data máxima
+    is_max_dt = df_niveis['data_hora_medicao'].eq(max_dt)
+
+    #    Depois, calcula a maior vazão **apenas** considerando essas linhas
+    #    Truque: substitui vazões fora da data máxima por NaN, faz o groupby max e propaga
+    cota_only_on_max_dt = df_niveis['cota_adotada'].where(is_max_dt)
+    max_cota_on_max_dt = cota_only_on_max_dt.groupby(df_niveis['codigoestacao']).transform('max')
+
+    # 4) Condição da data (parte inteira) >= hoje - 2 dias
+    #    (Se precisar de timezone específico, ajuste aqui) alterado para 1
+    hoje_menos_2 = (datetime.now().date() - timedelta(days=1))
+    cond_data = df_niveis['data_hora_medicao'].dt.date >= hoje_menos_2
+
+    # 5) Monta a coluna booleana, protegendo contra nulos
+    df_niveis['UltimaMedicao'] = (
+        df_niveis['data_hora_medicao'].notna() &
+        max_dt.notna() &
+        df_niveis['cota_adotada'].notna() &
+        max_cota_on_max_dt.notna() &
+        df_niveis['data_hora_medicao'].eq(max_dt) &
+        df_niveis['cota_adotada'].eq(max_cota_on_max_dt) &
+        cond_data
+    )
+
+    df_niveis
+
+    # Garantir tipos (ajuste conforme seu pipeline)
+    df_niveis['UltimaMedicao'] = df_niveis['UltimaMedicao'].astype(bool)
+    df_niveis['id'] = df_niveis['id'].astype('string')
+
+    # Tratar NaNs coerentemente com "blank()" do DAX
+    for col in ['cota_adotada', 'Estiagem', 'Atenção', 'Alerta', 'Inundação']:
+        df_niveis[col] = pd.to_numeric(df_niveis[col], errors='coerce')
+
+    # Condição "N/A" inicial (equivalente ao primeiro IF do DAX)
+    cond_na = (
+        # (~df_niveis['UltimaMedicao']) |                         # UltimaMedição = False
+        (df_niveis['id'].fillna('') == '') |                    # id = ""
+        (df_niveis['cota_adotada'].isna())                      # Cota_Adotada = blank()
+    )
+
+    # Inicializa com N/A onde a primeira condição é verdadeira
+    nivel = np.where(cond_na, "N/A", None)
+
+    # Para as demais condições, aplicamos na mesma ordem do seu DAX:
+    mask_else = (nivel == None)
+
+    cond_estiagem = (df_niveis['cota_adotada'] <= df_niveis['Estiagem'])
+    nivel = np.where(mask_else & cond_estiagem, "Estiagem", nivel)
+
+    mask_else = (nivel == None)
+    cond_inund = (df_niveis['cota_adotada'] >= df_niveis['Inundação'])
+    nivel = np.where(mask_else & cond_inund, "Inundação", nivel)
+
+    mask_else = (nivel == None)
+    cond_alerta = (df_niveis['cota_adotada'] >= df_niveis['Alerta'])
+    nivel = np.where(mask_else & cond_alerta, "Alerta", nivel)
+
+    mask_else = (nivel == None)
+    cond_atencao = (df_niveis['cota_adotada'] >= df_niveis['Atenção'])
+    nivel = np.where(mask_else & cond_atencao, "Atenção", nivel)
+
+    mask_else = (nivel == None)
+    cond_ok = (df_niveis['cota_adotada'] < df_niveis['Atenção'])
+    nivel = np.where(mask_else & cond_ok, "OK", nivel)
+
+    # Qualquer outro caso vira "N/A" (último ELSE do DAX)
+    nivel = np.where(nivel == None, "N/A", nivel)
+
+    df_niveis['Nível'] = nivel.astype(str)
+
+    # df_niveis["Cor"] = df_niveis['Nível'].map({
+    #     "N/A": "#A9A9A9", #"Cinza",
+    #     "OK": "#118DFF", # "Azul"
+    #     "Estiagem": "#A0522D", # "Marrom"
+    #     "Atenção": "#FFFF00", # "Amarelo",
+    #     "Alerta": "#FF7600", #"Vermelho"
+    #     "Inundação": "#FF0000" #"Roxo"
+    # }).fillna("#A9A9A9")  # Cor padrão para casos não mapeados
+
+    df_niveis["aux_Ordem"] = df_niveis['Nível'].map({
+        "N/A": 0,
+        "OK": 1,
+        "Atenção": 3,
+        "Alerta": 4,
+        "Estiagem": 2,
+        "Inundação": 5
+    }).fillna(0).astype(int)
+
+    # df_niveis.to_parquet(CAMINHO / f"hidro_niveis_com_alertas_{datetime.today().strftime('%Y%m%d%H%M%S')}.parquet", index=False)
+    df_niveis.to_parquet(CAMINHO / "hidro_niveis_com_alertas.parquet", index=False)
+       
+    estacoes = pd.read_parquet(CAMINHO / "hidro_estacoes.parquet")
+    estacoes = estacoes.merge(wide, on="id", how="left").sort_values("codigoestacao").reset_index(drop=True)
+    estacoes.to_parquet(CAMINHO / "hidro_estacoes_com_alertas.parquet", index=False)
+    
+    # print(CAMINHO / f"hidro_niveis_com_alertas_{datetime.today().strftime('%Y%m%d%H%M%S')}.parquet")
+    print(CAMINHO / "hidro_niveis_com_alertas.parquet")
+    print(CAMINHO / "hidro_estacoes_com_alertas.parquet")
+    
+    return df_niveis
+
+def hidro(INTERVALO = 'DIAS_2'):
+    while True:
+        # inicio = datetime.now()
+        df_niveis = hidroweb(ID_HIDRO, SENHA_HIDRO, CAMINHO, INTERVALO)
+        calc_hidro(df_niveis, CAMINHO)
+        # fim = datetime.now()
+        # clear_output(wait=True)
+        # print(f"{(fim - inicio).total_seconds()} segundos para executar script hidroweb." )
+        # break
+
